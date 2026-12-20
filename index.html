@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<!-- iOSでアプリとして動かすための設定 -->
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="BlackMIDI暴走">
+<title>Black MIDI ピッチ暴走</title>
+<style>
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+    background: #121212;
+    color: #fff;
+    padding: 40px 20px 20px;
+    max-width: 600px;
+    margin: auto;
+    user-select: none;
+  }
+  h2 { color: #ff4757; text-align: center; margin-bottom: 20px; }
+  .box { background: #1e1e1e; padding: 16px; border-radius: 12px; margin-bottom: 16px; }
+  label { display: block; margin-bottom: 8px; font-weight: bold; font-size: 14px; }
+  input[type="file"] { width: 100%; margin-bottom: 14px; color: #ccc; }
+  input[type="range"] { width: 100%; margin-bottom: 14px; accent-color: #ff4757; }
+  button {
+    background: #ff4757;
+    color: white;
+    border: none;
+    padding: 15px;
+    font-size: 16px;
+    border-radius: 10px;
+    width: 100%;
+    font-weight: bold;
+    margin-bottom: 10px;
+  }
+  button.stop { background: #57606f; }
+  button:disabled { background: #333; color: #777; }
+  #status {
+    margin-top: 15px;
+    padding: 12px;
+    background: #000;
+    border-radius: 8px;
+    font-family: monospace;
+    color: #2ed573;
+    font-size: 13px;
+    word-break: break-all;
+  }
+</style>
+</head>
+<body>
+
+<h2>Black MIDI ピッチ暴走</h2>
+
+<div class="box">
+  <label>1. SoundFont (.sf2) を選択</label>
+  <input type="file" id="sf2Input" accept=".sf2">
+
+  <label>2. MIDIファイル (.mid) を選択</label>
+  <input type="file" id="midInput" accept=".mid,.midi">
+</div>
+
+<div class="box">
+  <label>暴走が始まる同時発音数: <span id="threshVal">50</span> 音</label>
+  <input type="range" id="threshold" min="5" max="300" value="50">
+
+  <label>ピッチ上昇の激しさ: <span id="powerVal">150</span></label>
+  <input type="range" id="power" min="10" max="500" value="150">
+</div>
+
+<button id="playBtn" disabled>ファイルを選択してください</button>
+<button id="stopBtn" class="stop" disabled>停止 / リセット</button>
+<div id="status">待機中...</div>
+
+<script type="module">
+  import { Sequencer, Synthetizer } from 'https://esm.sh';
+
+  let audioCtx;
+  let synth;
+  let seq;
+  let sf2Buffer = null;
+  let midBuffer = null;
+  let activeNotes = 0;
+
+  const sf2Input = document.getElementById('sf2Input');
+  const midInput = document.getElementById('midInput');
+  const playBtn = document.getElementById('playBtn');
+  const stopBtn = document.getElementById('stopBtn');
+  const status = document.getElementById('status');
+  const thresholdSlider = document.getElementById('threshold');
+  const powerSlider = document.getElementById('power');
+
+  thresholdSlider.oninput = () => document.getElementById('threshVal').textContent = thresholdSlider.value;
+  powerSlider.oninput = () => document.getElementById('powerVal').textContent = powerSlider.value;
+
+  function checkReady() {
+    if (sf2Buffer && midBuffer) {
+      playBtn.disabled = false;
+      playBtn.textContent = "再生スタート";
+      status.textContent = "準備完了！再生ボタンを押してください。";
+    }
+  }
+
+  sf2Input.onchange = async (e) => {
+    const file = e.target.files[0];
+    if (file) {
+      sf2Buffer = await file.arrayBuffer();
+      status.textContent = "SF2読込完了: " + file.name;
+      checkReady();
+    }
+  };
+
+  midInput.onchange = async (e) => {
+    const file = e.target.files[0];
+    if (file) {
+      midBuffer = await file.arrayBuffer();
+      status.textContent = "MIDI読込完了: " + file.name;
+      checkReady();
+    }
+  };
+
+  playBtn.onclick = async () => {
+    try {
+      if (!audioCtx) {
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      }
+      if (audioCtx.state === 'suspended') {
+        await audioCtx.resume();
+      }
+
+      status.textContent = "音源を初期化中...";
+      activeNotes = 0;
+      synth = new Synthetizer(audioCtx.destination, sf2Buffer);
+      await synth.isReady;
+
+      const origNoteOn = synth.noteOn.bind(synth);
+      const origNoteOff = synth.noteOff.bind(synth);
+
+      synth.noteOn = (channel, midiNote, velocity) => {
+        activeNotes++;
+        applyPitchGlitch();
+        origNoteOn(channel, midiNote, velocity);
+      };
+
+      synth.noteOff = (channel, midiNote) => {
+        activeNotes = Math.max(0, activeNotes - 1);
+        applyPitchGlitch();
+        origNoteOff(channel, midiNote);
+      };
+
+      function applyPitchGlitch() {
+        const thresh = parseInt(thresholdSlider.value, 10);
+        const power = parseInt(powerSlider.value, 10);
+
+        if (activeNotes > thresh) {
+          const excess = activeNotes - thresh;
+          const bendValue = Math.min(16383, 8192 + excess * power);
+          for (let ch = 0; ch < 16; ch++) {
+            if (ch !== 9) {
+              synth.pitchWheel(ch, bendValue & 0x7F, (bendValue >> 7) & 0x7F);
+            }
+          }
+        } else {
+          for (let ch = 0; ch < 16; ch++) {
+            if (ch !== 9) {
+              synth.pitchWheel(ch, 0, 64);
+            }
+          }
+        }
+        status.textContent = `再生中 | 同時発音数: ${activeNotes} 音`;
+      }
+
+      seq = new Sequencer([{ binary: midBuffer }], synth);
+      seq.play();
+      playBtn.disabled = true;
+      stopBtn.disabled = false;
+    } catch (err) {
+      status.textContent = "エラー: " + err.message;
+    }
+  };
+
+  stopBtn.onclick = () => {
+    if (seq) {
+      seq.pause();
+    }
+    if (audioCtx) {
+      audioCtx.close();
+      audioCtx = null;
+    }
+    activeNotes = 0;
+    playBtn.disabled = false;
+    stopBtn.disabled = true;
+    status.textContent = "停止しました。再度再生できます。";
+  };
+</script>
+</body>
+</html>
